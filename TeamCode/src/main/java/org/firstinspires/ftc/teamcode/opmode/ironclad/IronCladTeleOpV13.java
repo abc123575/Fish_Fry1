@@ -28,47 +28,59 @@ public class IronCladTeleOpV13 extends OpMode {
     private DcMotor frontLeft, frontRight;
     private DcMotor backLeft, backRight;
 
-    // Expansion Hub: flywheel, front intake (ex-turntable), middleintake (port 3 unused)
-    private DcMotor flywheel, intake, middleintake;
+    private DcMotor flywheel, intake, intake2, turntable;
 
-    private Servo turretHead;
-    private CRServo kicker, blocker;
+    private Servo turretHead, blocker;
+    private CRServo kicker;
 
     private IMU imu;
     private Limelight3A limelight;
 
     // ========================================
-    // DRIVE, INTAKE & BLOCKER CONSTANTS
+    // DRIVE & INTAKE CONSTANTS
     // ========================================
 
     private static final double DRIVE_SPEED = 1.0;
     private static final double INTAKE_SPEED = 1.0;
-    private static final double MIDDLE_INTAKE_SPEED = -1.0;
+    private static final double INTAKE2_SPEED = -1.0;
     private static final double DEADZONE = 0.05;
-    private static final double TRIGGER_ON_THRESHOLD = 0.15;
-    private static final double TRIGGER_OFF_THRESHOLD = 0.08;
-
-    // CRServo blocker (hold X to open/run, hold B to close/reverse, release to stop)
-    private static final double BLOCKER_OPEN_POWER = 0.60;
-    private static final double BLOCKER_CLOSE_POWER = -0.60;
-    private double blockerPower = 0.0;
+    private static final double TRIGGER_THRESHOLD = 0.10;
 
     // ========================================
-    // SHOOTER CONSTANTS
+    // BLOCKER SERVO CONSTANTS (X = OPEN, B = CLOSE)
     // ========================================
+
+    private static final double BLOCKER_OPEN_POS = 0.80;
+    private static final double BLOCKER_CLOSED_POS = 0.20;
+    private double blockerPosition = BLOCKER_CLOSED_POS;
+
+    // ========================================
+    // 4-POCKET CAROUSEL & SHOOTER CONSTANTS
+    // ========================================
+
+    private static final double POCKET_TICKS = 134.425;
+    private static final double INTAKE_OFFSET_TICKS = POCKET_TICKS / 2.0;
+    private static final int POCKET_TOLERANCE = 3;
+
+    private static final double INDEX_POWER = 0.30;
+    private static final double INDEX_TIMEOUT_MS = 1500;
 
     private static final double FLYWHEEL_POWER = 1.0;
-    private static final double SPIN_UP_MS = 400;
+    private static final double SPIN_UP_MS = 1000;
 
     private static final double KICKER_POWER = 0.60;
     private static final double KICKER_UP_MS = 1000;
     private static final double KICKER_DOWN_MS = 1000;
 
-    private enum Phase { IDLE, SPIN_UP, KICK_UP, KICK_DOWN }
+    private enum Phase { IDLE, SPIN_UP, KICK_UP, KICK_DOWN, INDEX, INDEX_FAULT }
 
     private Phase phase = Phase.IDLE;
     private boolean flywheelOn = false;
-    private boolean intakeLatched = false;
+    private boolean intakeMode = false; // Auto-controlled: true only when intake 1 or 2 is active
+    private int pocketIndex = 0;
+    private int pocketTarget = 0;
+
+    private boolean prevRight, prevLeft;
 
     private final ElapsedTime phaseTimer = new ElapsedTime();
     private final ElapsedTime flywheelTimer = new ElapsedTime();
@@ -86,7 +98,7 @@ public class IronCladTeleOpV13 extends OpMode {
     private static final double TURRET_HOME = 0.50;
     private static final double TURRET_MIN = 0.05;
     private static final double TURRET_MAX = 1.0;
-    private static final double TURRET_AUTO_SIGN = 1.0;
+    private static final double TURRET_AUTO_SIGN = 1.0; // Flip to -1.0 if turret turns away from tag
 
     private static final double TURRET_KP = 0.0260;
     private static final double TURRET_KD = 0.0005;
@@ -102,23 +114,43 @@ public class IronCladTeleOpV13 extends OpMode {
 
     @Override
     public void init() {
-        // Control Hub motors (original drive directions)
+        // Control Hub motors
         backLeft = setupMotor("backLeft", DcMotorSimple.Direction.REVERSE);
         backRight = setupMotor("backRight", DcMotorSimple.Direction.FORWARD);
         frontLeft = setupMotor("frontLeft", DcMotorSimple.Direction.REVERSE);
         frontRight = setupMotor("frontRight", DcMotorSimple.Direction.FORWARD);
 
-        // Expansion Hub motors (flywheel reversed, port 3 intentionally unused)
+        // Expansion Hub motors
         flywheel = setupMotor("flywheel", DcMotorSimple.Direction.FORWARD);
         intake = setupMotor("intake", DcMotorSimple.Direction.FORWARD);
-        middleintake = setupMotor("middleintake", DcMotorSimple.Direction.FORWARD);
+        intake2 = setupMotor("intake2", DcMotorSimple.Direction.FORWARD);
 
-        turretHead = hardwareMap.get(Servo.class, "turretHead");
+        // Turntable carousel encoder setup
+        turntable = hardwareMap.get(DcMotor.class, "turntable");
+        turntable.setDirection(DcMotorSimple.Direction.FORWARD);
+        turntable.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        turntable.setMode(DcMotor.RunMode.STOP_AND_RESET_ENCODER);
+        pocketIndex = 0;
+        pocketTarget = 0;
+        turntable.setTargetPosition(0);
+        turntable.setMode(DcMotor.RunMode.RUN_TO_POSITION);
+        turntable.setPower(0);
+
+        // Control Hub servos (matches Robot Config exactly)
+        blocker = hardwareMap.get(Servo.class, "Blocker"); // Servo 1
+        blocker.setPosition(blockerPosition);
+
+        turretHead = hardwareMap.get(Servo.class, "turretHead"); // Servo 4
         turretHead.setPosition(TURRET_HOME);
 
-        blocker = setupCRServo("Blocker");
-        kicker = setupCRServo("kicker");
+        kicker = hardwareMap.get(CRServo.class, "kicker"); // Servo 5
+        kicker.setDirection(DcMotorSimple.Direction.FORWARD);
+        kicker.setPower(0);
+        if (kicker instanceof PwmControl) {
+            ((PwmControl) kicker).setPwmEnable();
+        }
 
+        // Built-in IMU
         imu = hardwareMap.get(IMU.class, "imu");
         imu.initialize(new IMU.Parameters(
                 new RevHubOrientationOnRobot(
@@ -127,9 +159,11 @@ public class IronCladTeleOpV13 extends OpMode {
                 )
         ));
 
+        // Limelight 3A (USB)
         limelight = hardwareMap.get(Limelight3A.class, "limelight");
+        limelight.pipelineSwitch(APRILTAG_PIPELINE);
 
-        telemetry.addLine("IRONCLAD V13 READY: Verify blocker direction gently on X/B.");
+        telemetry.addLine("IRONCLAD V13 READY: Align pocket & kicker down before START.");
         telemetry.update();
     }
 
@@ -137,6 +171,7 @@ public class IronCladTeleOpV13 extends OpMode {
     public void init_loop() {
         telemetry.addLine("===== PRE-MATCH CHECK =====");
         telemetry.addData("Battery", "%.2f V", batteryVoltage());
+        telemetry.addData("Turntable Zero", "%d ticks", turntable.getCurrentPosition());
         telemetry.addData("Blocker Port", blocker.getConnectionInfo());
         telemetry.addData("Turret Port", turretHead.getConnectionInfo());
         telemetry.addData("Kicker Port", kicker.getConnectionInfo());
@@ -145,12 +180,12 @@ public class IronCladTeleOpV13 extends OpMode {
 
     @Override
     public void start() {
-        intakeLatched = false;
+        prevRight = gamepad2.dpad_right;
+        prevLeft = gamepad2.dpad_left;
+
         lastTurretError = 0.0;
         isLockedOn = false;
         loopTimer.reset();
-
-        limelight.pipelineSwitch(APRILTAG_PIPELINE);
         limelight.start();
     }
 
@@ -163,7 +198,9 @@ public class IronCladTeleOpV13 extends OpMode {
         double dt = Math.min(Math.max(loopTimer.seconds(), 0.005), 0.05);
         loopTimer.reset();
 
+        // ----------------------------------------
         // 1. MECANUM DRIVE (GAMEPAD 1)
+        // ----------------------------------------
         double y = deadzone(-gamepad1.left_stick_y);
         double x = deadzone(gamepad1.left_stick_x);
         double rx = deadzone(gamepad1.right_stick_x);
@@ -174,46 +211,53 @@ public class IronCladTeleOpV13 extends OpMode {
         backLeft.setPower((y - x + rx) / scale * DRIVE_SPEED);
         backRight.setPower((y + x - rx) / scale * DRIVE_SPEED);
 
-        // 2. FRONT INTAKE (TRIGGERS) & MIDDLE INTAKE (BUMPERS)
-        boolean in1Fwd = triggerActive(gamepad1.right_trigger, gamepad2.right_trigger, intakeLatched);
-        boolean in1Rev = triggerActive(gamepad1.left_trigger, gamepad2.left_trigger, intakeLatched);
+        // ----------------------------------------
+        // 2. SEPARATE INTAKES & OUTTAKES
+        //    Right Trigger = intake 1 | Left Trigger = outtake 1
+        //    Right Bumper  = intake 2 | Left Bumper  = outtake 2
+        // ----------------------------------------
+        boolean in1Fwd = gamepad1.right_trigger > TRIGGER_THRESHOLD || gamepad2.right_trigger > TRIGGER_THRESHOLD;
+        boolean in1Rev = gamepad1.left_trigger > TRIGGER_THRESHOLD || gamepad2.left_trigger > TRIGGER_THRESHOLD;
         double intakePower = directionalPower(in1Fwd, in1Rev, INTAKE_SPEED);
         intake.setPower(intakePower);
 
-        boolean midFwd = gamepad1.right_bumper || gamepad2.right_bumper;
-        boolean midRev = gamepad1.left_bumper || gamepad2.left_bumper;
-        double middlePower = directionalPower(midFwd, midRev, MIDDLE_INTAKE_SPEED);
-        middleintake.setPower(middlePower);
+        boolean in2Fwd = gamepad1.right_bumper || gamepad2.right_bumper;
+        boolean in2Rev = gamepad1.left_bumper || gamepad2.left_bumper;
+        double intake2Power = directionalPower(in2Fwd, in2Rev, INTAKE2_SPEED);
+        intake2.setPower(intake2Power);
 
-        intakeLatched = (intakePower != 0.0 || middlePower != 0.0);
+        boolean intakeActive = (intakePower != 0.0 || intake2Power != 0.0);
 
-        // 3. BLOCKER CRSERVO CONTROL (HOLD X = OPEN, HOLD B = CLOSE)
-        boolean blockerOpen = gamepad1.x || gamepad2.x;
-        boolean blockerClose = gamepad1.b || gamepad2.b;
-        blockerPower = directionalPower(blockerOpen, blockerClose, BLOCKER_OPEN_POWER);
-        if (blockerClose && !blockerOpen) {
-            blockerPower = BLOCKER_CLOSE_POWER;
+        // ----------------------------------------
+        // 3. BLOCKER CONTROL (X = Open, B = Close)
+        // ----------------------------------------
+        if (gamepad1.x || gamepad2.x) {
+            blockerPosition = BLOCKER_OPEN_POS;
         }
-        blocker.setPower(blockerPower);
+        if (gamepad1.b || gamepad2.b) {
+            blockerPosition = BLOCKER_CLOSED_POS;
+        }
+        blocker.setPosition(blockerPosition);
 
-        // 4. SHOOTER START / STOP (Y = Start, A = Stop) & LIMELIGHT PD AUTO-LOCK
-        boolean shootPressed = gamepad1.y || gamepad2.y;
-        boolean stopPressed = gamepad1.a || gamepad2.a;
-
-        if (shootPressed) {
-            setFlywheel(true);
-            if (phase == Phase.IDLE) {
-                enter(Phase.SPIN_UP);
+        // ----------------------------------------
+        // 4. TURRET START / STOP (Y = Start, A = Stop) & LIMELIGHT PD AUTO-LOCK
+        // ----------------------------------------
+        if (gamepad1.y || gamepad2.y) {
+            if (!intakeMode && phase != Phase.INDEX_FAULT) {
+                setFlywheel(true);
+                if (phase == Phase.IDLE) {
+                    enter(Phase.SPIN_UP);
+                }
             }
         }
-        if (stopPressed) {
+        if (gamepad1.a || gamepad2.a) {
             setFlywheel(false);
             kicker.setPower(0);
             enter(Phase.IDLE);
         }
 
         FiducialResult trackedTag = getBestAprilTag();
-        boolean autoTrackActive = flywheelOn || shootPressed;
+        boolean autoTrackActive = flywheelOn || (gamepad1.y || gamepad2.y);
 
         if (autoTrackActive && trackedTag != null) {
             double tx = trackedTag.getTargetXDegrees();
@@ -236,25 +280,60 @@ public class IronCladTeleOpV13 extends OpMode {
         }
         turretHead.setPosition(turretPosition);
 
-        // 5. SHOOTER STATE MACHINE
+        // ----------------------------------------
+        // 5. 4-POCKET CAROUSEL & SHOOTER STATE MACHINE
+        //    Turntable shifts to INTAKE_OFFSET automatically when intake is active
+        // ----------------------------------------
+        boolean stepRight = gamepad2.dpad_right && !prevRight;
+        boolean stepLeft = gamepad2.dpad_left && !prevLeft;
+        prevRight = gamepad2.dpad_right;
+        prevLeft = gamepad2.dpad_left;
+
+        if (phase == Phase.IDLE) {
+            if (intakeActive != intakeMode) {
+                intakeMode = intakeActive;
+                if (intakeMode) {
+                    setFlywheel(false);
+                }
+                indexCarousel();
+            } else if (!intakeMode && gamepad2.dpad_right != gamepad2.dpad_left && (stepRight || stepLeft)) {
+                pocketIndex += stepRight ? 1 : -1;
+                indexCarousel();
+            }
+        }
+
         updateShooter();
 
-        // 6. TELEMETRY
+        // ----------------------------------------
+        // 6. TELEMETRY (WITH INTAKE DIAGNOSTICS)
+        // ----------------------------------------
         telemetry.addLine("===== IRONCLAD V13 =====");
         telemetry.addData("Battery", "%.2f V", batteryVoltage());
-        telemetry.addData("Intakes", "front=%.2f | mid=%.2f", intakePower, middlePower);
-        telemetry.addData("Blocker CR", "%.2f (%s)", blockerPower,
-                blockerPower > 0 ? "OPENING" : (blockerPower < 0 ? "CLOSING" : "STOPPED"));
+        telemetry.addData("Intake Raw (G1)", "R2=%.2f L2=%.2f R1=%b L1=%b",
+                gamepad1.right_trigger, gamepad1.left_trigger,
+                gamepad1.right_bumper, gamepad1.left_bumper);
+        telemetry.addData("Intake Cmd", "in1=%.2f | in2=%.2f | mode=%s",
+                intakePower, intake2Power, intakeMode ? "INTAKE" : "SHOOT");
         telemetry.addData("Auto-Lock", "%s | Tag: %s",
                 isLockedOn ? "LOCKED" : (autoTrackActive ? "TRACKING" : "OFF"),
                 trackedTag != null ? ("ID " + trackedTag.getFiducialId() + " tx=" + String.format("%.1f°", trackedTag.getTargetXDegrees())) : "NONE");
+        telemetry.addData("Carousel (Auto)", "%s | Pocket %d/4 (%d/%d ticks)",
+                intakeMode ? "INTAKE OFFSET" : "SHOOT ALIGN",
+                Math.floorMod(pocketIndex, 4) + 1,
+                turntable.getCurrentPosition(),
+                pocketTarget);
         telemetry.addData("Shooter Phase", "%s | Flywheel: %s", phase, flywheelOn ? "ON" : "OFF");
+        telemetry.addData("Blocker Pos", "%.2f (%s)", blockerPosition,
+                blockerPosition >= BLOCKER_OPEN_POS - 0.05 ? "OPEN" : "CLOSED");
         telemetry.addData("Turret Pos", "%.3f", turretPosition);
+        if (phase == Phase.INDEX_FAULT) {
+            telemetry.addLine("WARNING: Index timed out! Realign carousel and press A to reset.");
+        }
         telemetry.update();
     }
 
     // ========================================
-    // SHOOTER HELPERS
+    // SHOOTER & CAROUSEL HELPERS
     // ========================================
 
     private void updateShooter() {
@@ -267,8 +346,7 @@ public class IronCladTeleOpV13 extends OpMode {
                 break;
             case KICK_UP:
                 if (phaseTimer.milliseconds() >= KICKER_UP_MS) {
-                    kicker.setPower(-KICKER_POWER);
-                    enter(Phase.KICK_DOWN);
+                    beginReturn();
                 }
                 break;
             case KICK_DOWN:
@@ -277,9 +355,36 @@ public class IronCladTeleOpV13 extends OpMode {
                     enter(Phase.IDLE);
                 }
                 break;
+            case INDEX:
+                if (atPocket()) {
+                    turntable.setPower(0);
+                    enter(Phase.IDLE);
+                } else if (phaseTimer.milliseconds() >= INDEX_TIMEOUT_MS) {
+                    turntable.setPower(0);
+                    setFlywheel(false);
+                    enter(Phase.INDEX_FAULT);
+                }
+                break;
             default:
                 break;
         }
+    }
+
+    private void indexCarousel() {
+        pocketTarget = (int) Math.round(pocketIndex * POCKET_TICKS + (intakeMode ? INTAKE_OFFSET_TICKS : 0));
+        turntable.setTargetPosition(pocketTarget);
+        turntable.setMode(DcMotor.RunMode.RUN_TO_POSITION);
+        turntable.setPower(INDEX_POWER);
+        enter(Phase.INDEX);
+    }
+
+    private boolean atPocket() {
+        return Math.abs(turntable.getCurrentPosition() - pocketTarget) <= POCKET_TOLERANCE;
+    }
+
+    private void beginReturn() {
+        kicker.setPower(-KICKER_POWER);
+        enter(Phase.KICK_DOWN);
     }
 
     private void enter(Phase next) {
@@ -298,11 +403,6 @@ public class IronCladTeleOpV13 extends OpMode {
     // GENERAL HELPERS
     // ========================================
 
-    private boolean triggerActive(double g1, double g2, boolean wasActive) {
-        double threshold = wasActive ? TRIGGER_OFF_THRESHOLD : TRIGGER_ON_THRESHOLD;
-        return g1 > threshold || g2 > threshold;
-    }
-
     private DcMotor setupMotor(String name, DcMotorSimple.Direction direction) {
         DcMotor motor = hardwareMap.get(DcMotor.class, name);
         motor.setDirection(direction);
@@ -310,16 +410,6 @@ public class IronCladTeleOpV13 extends OpMode {
         motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
         motor.setPower(0);
         return motor;
-    }
-
-    private CRServo setupCRServo(String name) {
-        CRServo servo = hardwareMap.get(CRServo.class, name);
-        servo.setDirection(DcMotorSimple.Direction.FORWARD);
-        servo.setPower(0);
-        if (servo instanceof PwmControl) {
-            ((PwmControl) servo).setPwmEnable();
-        }
-        return servo;
     }
 
     private double deadzone(double value) {
@@ -354,10 +444,9 @@ public class IronCladTeleOpV13 extends OpMode {
     @Override
     public void stop() {
         if (kicker != null) kicker.setPower(0);
-        if (blocker != null) blocker.setPower(0);
         if (limelight != null) limelight.stop();
         for (DcMotor motor : new DcMotor[] {
-                frontLeft, frontRight, backLeft, backRight, intake, middleintake, flywheel
+                frontLeft, frontRight, backLeft, backRight, intake, intake2, flywheel, turntable
         }) {
             if (motor != null) motor.setPower(0);
         }

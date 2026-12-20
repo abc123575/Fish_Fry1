@@ -43,6 +43,7 @@ public class IronCladTeleOpV12 extends OpMode {
     private static final double DRIVE_SPEED = 1.0;
     private static final double INTAKE_SPEED = 1.0;
     private static final double INTAKE_SPEED2 = -1.0;
+
     private static final double FLYWHEEL_SPEED = 1.0;
     private static final double TURNTABLE_SPEED = 0.23;
     private static final double TURNTABLE_ALIGN_SPEED = 0.25;     // G2 R2 fine alignment speed (0.25)
