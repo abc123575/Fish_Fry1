@@ -1,7 +1,6 @@
-package org.firstinspires.ftc.teamcode.pedro.procedures;
+package org.firstinspires.ftc.teamcode.auto.pedro.procedures;
 
 import com.pedropathing.math.Pose;
-import com.pedropathing.math.Vector2D;
 import com.pedropathing.revhub.localizers.Encoder;
 import com.pedropathing.revhub.localizers.RevHubIMU;
 import com.pedropathing.revhub.localizers.ThreeWheelIMUConfig;
@@ -13,6 +12,7 @@ import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.hardware.rev.RevHubOrientationOnRobot;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
+import com.qualcomm.robotcore.hardware.DcMotorSimple;
 import com.qualcomm.robotcore.hardware.HardwareMap;
 
 import java.util.List;
@@ -22,10 +22,6 @@ public class ThreeWheelIMUTuner extends Procedure {
     private static String leftEncoderName = "lf";
     private static String rightEncoderName = "rr";
     private static String strafeEncoderName = "lr";
-    private static String frontLeftName = "lf";
-    private static String backLeftName = "lr";
-    private static String frontRightName = "rf";
-    private static String backRightName = "rr";
     private static String imuName = "imu";
     private static RevHubOrientationOnRobot.LogoFacingDirection logoDirection =
             RevHubOrientationOnRobot.LogoFacingDirection.UP;
@@ -43,10 +39,6 @@ public class ThreeWheelIMUTuner extends Procedure {
         Inputs.Field<String> leftEncoder = setup.s("Left Encoder Motor Name").withDefault("lf");
         Inputs.Field<String> rightEncoder = setup.s("Right Encoder Motor Name").withDefault("rr");
         Inputs.Field<String> strafeEncoder = setup.s("Strafe Encoder Motor Name").withDefault("lr");
-        Inputs.Field<String> frontLeft = setup.s("Front Left Drive Motor Name").withDefault("lf");
-        Inputs.Field<String> backLeft = setup.s("Back Left Drive Motor Name").withDefault("lr");
-        Inputs.Field<String> frontRight = setup.s("Front Right Drive Motor Name").withDefault("rf");
-        Inputs.Field<String> backRight = setup.s("Back Right Drive Motor Name").withDefault("rr");
         Inputs.Field<String> imu = setup.s("IMU HardwareMap Name").withDefault("imu");
         Inputs.Field<RevHubOrientationOnRobot.LogoFacingDirection> logo =
                 setup.e("Logo Facing Direction", RevHubOrientationOnRobot.LogoFacingDirection.class)
@@ -58,10 +50,6 @@ public class ThreeWheelIMUTuner extends Procedure {
         leftEncoderName = leftEncoder.get();
         rightEncoderName = rightEncoder.get();
         strafeEncoderName = strafeEncoder.get();
-        frontLeftName = frontLeft.get();
-        backLeftName = backLeft.get();
-        frontRightName = frontRight.get();
-        backRightName = backRight.get();
         imuName = imu.get();
         logoDirection = logo.get();
         usbDirection = usb.get();
@@ -99,14 +87,14 @@ public class ThreeWheelIMUTuner extends Procedure {
         List<Double> leftOffsets = runOpMode(new ThreeWheelIMUOffsets(
                 true, forward, lateral, left.get(1), right.get(1), strafe.get(1)));
         if (leftOffsets == null) {
-            abort("Left stage ended without parallel pod travel. Rotate about 180 degrees CCW, then press Stop.");
+            abort("Left stage ended without parallel pod travel. Rotate 180 degrees CCW, then press Stop.");
             return;
         }
         List<Double> rightOffsets = runOpMode(new ThreeWheelIMUOffsets(
                 false, forward, lateral, left.get(1), right.get(1), strafe.get(1)));
 
         if (rightOffsets == null) {
-            abort("Right stage ended without parallel pod travel. Rotate about 180 degrees CCW, then press Stop.");
+            abort("Right stage ended without parallel pod travel. Rotate 180 degrees CCW, then press Stop.");
             return;
         }
         ThreeWheelIMUConfig config = config(true, forward, lateral,
@@ -165,10 +153,9 @@ public class ThreeWheelIMUTuner extends Procedure {
     }
 
     private List<Double> measure(String pod, double distance) throws InterruptedException {
-        ThreeWheelIMUResolution stage = new ThreeWheelIMUResolution(pod, distance);
-        List<Double> measured = runOpMode(stage);
+        List<Double> measured = runOpMode(new ThreeWheelIMUResolution(pod, distance));
         if (measured == null) {
-            abort(pod + " encoder measured " + Math.round(stage.movement) + " ticks. Check the encoder name and port, complete the push, then press Stop.");
+            abort(pod + " stage ended without a nonzero measurement. Check the displayed ticks, complete the push, then press Stop.");
             return null;
         }
         return measured;
@@ -201,12 +188,11 @@ public class ThreeWheelIMUTuner extends Procedure {
         for (LynxModule hub : map.getAll(LynxModule.class)) {
             hub.setBulkCachingMode(LynxModule.BulkCachingMode.AUTO);
         }
-        for (String name : new String[]{frontLeftName, backLeftName, frontRightName, backRightName}) {
-            DcMotorEx motor = map.tryGet(DcMotorEx.class, name);
-            if (motor == null) {
-                continue;
-            }
+        for (String name : new String[]{"lf", "lr", "rf", "rr"}) {
+            DcMotorEx motor = map.get(DcMotorEx.class, name);
             motor.setPower(0);
+            motor.setDirection(name.equals("lf") || name.equals("lr")
+                    ? DcMotorSimple.Direction.REVERSE : DcMotorSimple.Direction.FORWARD);
             motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
         }
         return new ThreeWheelIMULocalizer(map, config);
@@ -217,7 +203,6 @@ class ThreeWheelIMUResolution extends TuningOpMode<List<Double>> {
 
     String pod;
     double distance;
-    double movement;
 
     ThreeWheelIMUResolution(String pod, double distance) {
         super(pod + " Encoder Resolution and Direction",
@@ -231,27 +216,24 @@ class ThreeWheelIMUResolution extends TuningOpMode<List<Double>> {
     protected List<Double> runTuningOpMode() {
         ThreeWheelIMUConfig config = ThreeWheelIMUTuner.config(!pod.equals("Right"), 1.0, 1.0,
                 Encoder.FORWARD, Encoder.FORWARD, Encoder.FORWARD);
-        boolean previousUseIMU = ThreeWheelIMULocalizer.useIMU;
-        ThreeWheelIMULocalizer.useIMU = false;
-        try {
-            ThreeWheelIMULocalizer localizer = ThreeWheelIMUTuner.localizer(hardwareMap, config);
-            localizer.setPose(new Pose(0, 0));
+        ThreeWheelIMULocalizer localizer = ThreeWheelIMUTuner.localizer(hardwareMap, config);
+        localizer.setPose(new Pose(0, 0));
+        Pose position = null;
 
-            waitForStart();
-            while (!isStopRequested()) {
-                localizer.update();
-                if (!isStopRequested()) {
-                    movement = pod.equals("Strafe") ? localizer.pose().y() : localizer.pose().x();
-                }
-            }
-
-            if (Math.abs(movement) < 50) {
-                return null;
-            }
-            return List.of(Math.abs(movement / distance), movement < 0 ? Encoder.REVERSE : Encoder.FORWARD);
-        } finally {
-            ThreeWheelIMULocalizer.useIMU = previousUseIMU;
+        waitForStart();
+        while (!isStopRequested()) {
+            localizer.update();
+            position = localizer.pose();
         }
+
+        if (position == null) {
+            return null;
+        }
+        double movement = pod.equals("Strafe") ? position.y() : position.x();
+        if (movement == 0.0) {
+            return null;
+        }
+        return List.of(Math.abs(movement / distance), movement < 0 ? Encoder.REVERSE : Encoder.FORWARD);
     }
 }
 
@@ -267,7 +249,7 @@ class ThreeWheelIMUOffsets extends TuningOpMode<List<Double>> {
     ThreeWheelIMUOffsets(boolean left, double forward, double strafe,
                          double leftDirection, double rightDirection, double strafeDirection) {
         super((left ? "Left" : "Right") + " Pod Offset Identification",
-                "After Start, rotate about 180 degrees counterclockwise around the robot center. " +
+                "After Start, rotate exactly 180 degrees counterclockwise about the robot center. " +
                         "Keep that center fixed. Stop moving, press Stop to save this measurement.", true);
         this.left = left;
         this.forward = forward;
@@ -282,7 +264,7 @@ class ThreeWheelIMUOffsets extends TuningOpMode<List<Double>> {
         ThreeWheelIMUConfig config = ThreeWheelIMUTuner.config(left, forward, strafe,
                 leftDirection, rightDirection, strafeDirection);
         boolean previousUseIMU = ThreeWheelIMULocalizer.useIMU;
-        ThreeWheelIMULocalizer.useIMU = true;
+        ThreeWheelIMULocalizer.useIMU = false;
         try {
             ThreeWheelIMULocalizer localizer = ThreeWheelIMUTuner.localizer(hardwareMap, config);
             localizer.setPose(new Pose(0, 0));
@@ -292,22 +274,13 @@ class ThreeWheelIMUOffsets extends TuningOpMode<List<Double>> {
             waitForStart();
             while (!isStopRequested()) {
                 localizer.update();
-                if (!isStopRequested()) {
-                    position = localizer.pose();
-                }
+                position = localizer.pose();
             }
 
             if (position == null) {
                 return null;
             }
-            Vector2D offset = AutoOffsets.turnOffset(position);
-            if (Math.abs(offset.y()) < 0.25) {
-                return null;
-            }
-            if (left ? offset.y() < 0 : offset.y() > 0) {
-                throw new IllegalStateException((left ? "Left" : "Right") + " pod measured on the wrong side, check the IMU orientation.");
-            }
-            return List.of(offset.y(), offset.x());
+            return List.of(-position.x() / Math.PI, position.y() / Math.PI);
         } finally {
             ThreeWheelIMULocalizer.useIMU = previousUseIMU;
         }
