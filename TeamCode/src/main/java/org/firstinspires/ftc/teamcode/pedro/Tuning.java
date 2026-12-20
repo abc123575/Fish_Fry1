@@ -30,7 +30,6 @@ public class Tuning {
     public static Procedure pinpointTuner() {
         return new PinpointTuner();
     }
-
     @Tuner
     public static Procedure foresightTuner() {
         return new ForesightTuner(
